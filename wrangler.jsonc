@@ -13,7 +13,7 @@
   ],
   "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "9e85039c7f784d0099e300c4dd45c2e1" }],
   // The `seerstack_events` stream (`wrangler basin pipelines streams get seerstack_events` shows its ID).
-  "pipelines": [{ "binding": "EVENTS", "stream": "REPLACE_WITH_STREAM_ID" }],
+  "pipelines": [{ "binding": "EVENTS", "stream": "385a4bb7f99f45479e5e01005cdfe2ce" }],
   "vars": {
     // Basin SQL reads `seerstack.events` from this account's R2 bucket.
     "CLOUDFLARE_ACCOUNT_ID": "8141a0b1e106d36cc7e4cc0d3f9f3ff8",
