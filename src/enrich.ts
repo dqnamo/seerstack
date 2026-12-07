@@ -77,9 +77,9 @@ export function parseUserAgent(ua: string): UserAgentParts {
   return { browser, os, device };
 }
 
-// ClickHouse DateTime64 wants "YYYY-MM-DD HH:MM:SS.sss" in UTC.
-export function toClickHouseTime(ms: number): string {
-  return new Date(ms).toISOString().replace("T", " ").replace("Z", "");
+// RFC 3339 in UTC, which the stream's timestamp fields and Basin SQL both read.
+export function toIsoTime(ms: number): string {
+  return new Date(ms).toISOString();
 }
 
 export async function sha256Hex(input: string): Promise<string> {

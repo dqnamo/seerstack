@@ -1,4 +1,4 @@
-import { cookielessId, isBot, parseUrl, parseUserAgent, referrerDomain, toClickHouseTime } from "./enrich";
+import { cookielessId, isBot, parseUrl, parseUserAgent, referrerDomain, toIsoTime } from "./enrich";
 
 export const MAX_BATCH = 500;
 const MAX_PROPERTIES_BYTES = 32 * 1024;
@@ -89,7 +89,7 @@ export async function normalizeEvents(
   // Browser events from bots aren't analytics.
   if (!ctx.trusted && isBot(ctx.userAgent)) return { rows, rejected: events.length, errors: ["bot user agent"] };
 
-  const receivedAt = toClickHouseTime(ctx.now);
+  const receivedAt = toIsoTime(ctx.now);
   const device = ctx.trusted ? { browser: "", os: "", device: "" } : parseUserAgent(ctx.userAgent);
   const geo = ctx.trusted ? { country: "", region: "", city: "" } : ctx;
   const cookieless = ctx.trusted ? "" : await cookielessId(ctx.salt, ctx.projectId, ctx.ip, ctx.userAgent, ctx.now);
@@ -130,7 +130,7 @@ export async function normalizeEvents(
     rows.push({
       project_id: ctx.projectId,
       event_id: str(raw.event_id, 100) || crypto.randomUUID(),
-      timestamp: toClickHouseTime(ts),
+      timestamp: toIsoTime(ts),
       received_at: receivedAt,
       event,
       distinct_id: userId || anonymousId,

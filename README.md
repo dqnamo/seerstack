@@ -1,11 +1,12 @@
 # Seerstack
 
-Web and product analytics for all my projects, with no dashboard. One Cloudflare Worker at https://seerstack.com takes events and stores them in Tinybird. Agents create projects and query the data over MCP, signing in with GitHub.
+Web and product analytics for all my projects, with no dashboard. One Cloudflare Worker at https://seerstack.com takes events and stores them in an Iceberg table in Cloudflare R2. Everything runs on Cloudflare. Agents create projects and query the data over MCP, signing in with GitHub.
 
 ```
 your sites ──/s.js + public key──► POST /e ─┐
-your servers ───────secret key───► POST /e ─┼──► seerstack Worker ──► Tinybird (events)
-agents ─────────────OAuth────────► /mcp ────┘          │
+your servers ───────secret key───► POST /e ─┼──► seerstack Worker ──► Pipelines ──► R2 (Iceberg events)
+agents ─────────────OAuth────────► /mcp ────┘          │                            ▲
+                                                       ├──► Basin SQL ──────────────┘
                                                        └──► D1 (projects, keys)
 ```
 
@@ -60,18 +61,44 @@ Ask your agent, e.g. _"Create a Seerstack project for saintdex.com"_. It calls `
 | `breakdown`                         | Top pages, sources, UTMs, countries, devices, events, or any `properties.<key>`               |
 | `list_events`                       | Which events a project sends, and their property keys                                         |
 | `funnel`                            | Step-by-step conversion, linking anonymous visits to signups                                  |
-| `get_schema` / `run_sql`            | Anything else, in read-only ClickHouse SQL                                                    |
+| `get_schema` / `run_sql`            | Anything else, in read-only SQL (Basin SQL, close to PostgreSQL)                              |
+
+Events show up in queries about a minute after they're sent.
 
 ## Deploying from scratch
 
-You need Tinybird (`tb`), Cloudflare (`wrangler`) and a GitHub OAuth App whose callback URL is `https://<your domain>/callback`.
+You need a Cloudflare account with R2 (`wrangler`) and a GitHub OAuth App whose callback URL is `https://<your domain>/callback`.
 
 ```bash
 pnpm install
 ```
 
+Create the bucket and turn on its Iceberg catalog, with compaction so small files get merged:
+
 ```bash
-tb login && tb --cloud deploy
+pnpm exec wrangler r2 bucket create seerstack-events
+```
+
+```bash
+pnpm exec wrangler basin catalog enable seerstack-events
+```
+
+```bash
+pnpm exec wrangler basin catalog compaction enable seerstack-events --token $CATALOG_TOKEN
+```
+
+`CATALOG_TOKEN` is an R2 API token with Admin Read & Write on the bucket. Use it again for the sink:
+
+```bash
+pnpm exec wrangler basin pipelines streams create seerstack_events --schema-file pipelines/events.schema.json
+```
+
+```bash
+pnpm exec wrangler basin pipelines sinks create seerstack_events_sink --type r2-data-catalog --bucket seerstack-events --namespace seerstack --table events --roll-interval 60 --catalog-token $CATALOG_TOKEN
+```
+
+```bash
+pnpm exec wrangler basin pipelines create seerstack_events_pipeline --sql-file pipelines/events.sql
 ```
 
 ```bash
@@ -82,14 +109,13 @@ pnpm exec wrangler d1 create seerstack
 pnpm exec wrangler kv namespace create OAUTH_KV
 ```
 
-Put the D1 and KV IDs, your Tinybird region, the GitHub app's client ID and your GitHub user ID (`gh api user --jq .id`) into `wrangler.jsonc`, along with your domain in `routes` and in `PUBLIC_URL` in `src/index.ts`. Then set the secrets. The two Tinybird tokens are the full values of `seerstack_ingest` and `seerstack_read`, and `ANON_SALT` is any long random string.
+Put the D1 and KV IDs, the stream ID (`wrangler basin pipelines streams get seerstack_events`), your account ID, the GitHub app's client ID and your GitHub user ID (`gh api user --jq .id`) into `wrangler.jsonc`, along with your domain in `routes` and in `PUBLIC_URL` in `src/index.ts`. Then set the secrets:
+
+- `BASIN_SQL_TOKEN` is an API token with Basin SQL Read, Basin Catalog Read and R2 Storage access to the bucket.
+- `ANON_SALT` is any long random string.
 
 ```bash
-pnpm exec wrangler secret put TINYBIRD_INGEST_TOKEN
-```
-
-```bash
-pnpm exec wrangler secret put TINYBIRD_READ_TOKEN
+pnpm exec wrangler secret put BASIN_SQL_TOKEN
 ```
 
 ```bash
@@ -108,17 +134,21 @@ pnpm exec wrangler d1 migrations apply seerstack --remote
 pnpm run deploy
 ```
 
-## Local development
+### Moving from Tinybird
+
+Earlier versions stored events in Tinybird. To bring that history across, copy it day by day into the stream's HTTP endpoint. The token needs Basin Pipelines Send.
 
 ```bash
-tb local start && tb build
+TINYBIRD_HOST=https://api.europe-west2.gcp.tinybird.co TINYBIRD_READ_TOKEN=... STREAM_URL=https://<stream-id>.ingest.cloudflare.com STREAM_TOKEN=... node scripts/copy-from-tinybird.mjs 2026-11-01 2026-12-08
 ```
+
+## Local development
 
 ```bash
 cp .dev.vars.example .dev.vars
 ```
 
-Fill in `.dev.vars` with the local tokens from `tb token copy seerstack_ingest` and `tb token copy seerstack_read`, then:
+`wrangler dev` simulates the stream, so events you send locally aren't stored. Queries go to the real table, so put a `BASIN_SQL_TOKEN` in `.dev.vars`. Then:
 
 ```bash
 pnpm exec wrangler d1 migrations apply seerstack --local
@@ -128,8 +158,12 @@ pnpm exec wrangler d1 migrations apply seerstack --local
 pnpm dev
 ```
 
+To check query changes without deploying, run the SQL against DataFusion, the engine behind Basin SQL:
+
 ```bash
-pnpm test
+python3 -m pip install datafusion pyarrow
 ```
 
-How it works and why: [`.context/`](.context/README.md).
+```bash
+SQL_DUMP=/tmp/q.json pnpm exec vitest run test/sql-dump.test.ts && python3 scripts/check-sql.py /tmp/q.json
+```

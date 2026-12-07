@@ -57,7 +57,7 @@ describe("normalizeEvents", () => {
       browser: "Chrome",
       os: "macOS",
       device: "desktop",
-      timestamp: "2026-11-02 12:00:00.000", // browser clocks are ignored
+      timestamp: "2026-11-02T12:00:00.000Z", // browser clocks are ignored
     });
     expect(rows[0]?.anonymous_id).toMatch(/^c_[0-9a-f]{24}$/);
     expect(rows[0]?.distinct_id).toBe(rows[0]?.anonymous_id);
@@ -98,7 +98,7 @@ describe("normalizeEvents", () => {
       distinct_id: "u_1",
       anonymous_id: "",
       properties: '{"plan":"pro"}',
-      timestamp: "2026-10-01 09:30:00.000",
+      timestamp: "2026-10-01T09:30:00.000Z",
       country: "",
       browser: "",
       lib: "server",
@@ -110,7 +110,7 @@ describe("normalizeEvents", () => {
       [{ event: "a", timestamp: NOW + 86_400_000 }, { event: "b", properties: { big: "x".repeat(40_000) } }, {}],
       server,
     );
-    expect(rows.map((r) => r.timestamp)).toEqual(["2026-11-02 13:00:00.000"]);
+    expect(rows.map((r) => r.timestamp)).toEqual(["2026-11-02T13:00:00.000Z"]);
     expect(rejected).toBe(2);
   });
 });

@@ -1,6 +1,6 @@
 # 0005 — Write straight to the Events API, no queue
 
-**Status:** Accepted
+**Status:** Superseded by [0009](./0009-events-in-r2-via-pipelines-and-basin-sql.md). Writes go to a Pipelines stream, which buffers durably.
 **Date:** 2026-11-02
 
 ## Context

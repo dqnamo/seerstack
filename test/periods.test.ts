@@ -41,7 +41,7 @@ describe("buckets", () => {
     expect(defaultInterval(resolveRange({ period: "12mo" }, NOW))).toBe("month");
   });
 
-  it("matches ClickHouse's bucket strings", () => {
+  it("matches Basin SQL's bucket strings", () => {
     const range = { from: new Date("2026-11-02T13:15:00Z"), to: new Date("2026-11-02T15:30:00Z") };
     expect(bucketKeys(range, "hour")).toEqual(["2026-11-02 13:00:00", "2026-11-02 14:00:00", "2026-11-02 15:00:00"]);
     expect(bucketKeys(resolveRange({ period: "30d" }, NOW), "week")[0]).toBe("2026-09-28"); // Monday

@@ -1,6 +1,6 @@
 # Seerstack
 
-Personal web and product analytics: one Cloudflare Worker (Hono) at seerstack.com that ingests events into Tinybird and serves an OAuth-protected MCP server where agents create projects and query data. No UI beyond a static homepage and the OAuth consent page.
+Personal web and product analytics: one Cloudflare Worker (Hono) at seerstack.com that ingests events into an Iceberg table in R2 (Pipelines in, Basin SQL out) and serves an OAuth-protected MCP server where agents create projects and query data. No UI beyond a static homepage and the OAuth consent page.
 
 ## Project context
 
@@ -15,8 +15,9 @@ Open the relevant ADRs and active plans before changing the areas they cover. Af
 
 ## Commands
 
-- `pnpm dev`: run the Worker locally (needs `.dev.vars`, Tinybird Local and `tb build`)
+- `pnpm dev`: run the Worker locally (needs `.dev.vars`; the stream is simulated, queries hit the real table)
 - `pnpm test`, `pnpm typecheck`, `pnpm check`
-- `tb build`: apply datafiles to Tinybird Local. `tb --cloud deploy`: apply them to Tinybird Cloud.
+- `SQL_DUMP=/tmp/q.json pnpm exec vitest run test/sql-dump.test.ts && python3 scripts/check-sql.py /tmp/q.json`: run every query against DataFusion with seeded events (needs `pip install datafusion pyarrow`)
+- `pnpm exec wrangler basin sql query <warehouse> "SELECT …"`: run SQL against the real table
 - `pnpm exec wrangler d1 migrations apply seerstack --remote` (or `--local`): apply D1 migrations
 - `pnpm run deploy`: deploy the Worker
