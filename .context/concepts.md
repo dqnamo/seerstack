@@ -8,7 +8,7 @@
 
 The key on a request decides which project its events belong to.
 
-**Event**: one row in Tinybird's `events` datasource. Three kinds share the table:
+**Event**: one row in the `seerstack.events` Iceberg table in R2. Three kinds share the table:
 - `$pageview`: sent by the browser tracker on load and on SPA navigation.
 - `$identify`: links the current `anonymous_id` to a `user_id`, with user traits in `properties`.
 - Product events: any other name (`signup`, `purchase`), from the browser or a server.

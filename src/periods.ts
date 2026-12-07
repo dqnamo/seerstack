@@ -60,13 +60,13 @@ export function defaultInterval(range: Range): Interval {
   return days <= 2 ? "hour" : days <= 92 ? "day" : "month";
 }
 
-// The ClickHouse expression that buckets `timestamp`, and the TypeScript
+// The Basin SQL expression that buckets `timestamp`, and the TypeScript
 // equivalent used to zero-fill buckets with no events. Weeks start on Monday.
 export const BUCKET_SQL: Record<Interval, string> = {
-  hour: "toString(toStartOfHour(toDateTime(timestamp)))",
-  day: "toString(toDate(timestamp))",
-  week: "toString(toMonday(timestamp))",
-  month: "toString(toStartOfMonth(timestamp))",
+  hour: "to_char(date_trunc('hour', timestamp), '%Y-%m-%d %H:00:00')",
+  day: "to_char(date_trunc('day', timestamp), '%Y-%m-%d')",
+  week: "to_char(date_trunc('week', timestamp), '%Y-%m-%d')",
+  month: "to_char(date_trunc('month', timestamp), '%Y-%m-%d')",
 };
 
 function floorTo(d: Date, interval: Interval): Date {

@@ -1,0 +1,134 @@
+{
+  "fields": [
+    {
+      "name": "project_id",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "event_id",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "timestamp",
+      "type": "timestamp",
+      "required": true
+    },
+    {
+      "name": "received_at",
+      "type": "timestamp",
+      "required": true
+    },
+    {
+      "name": "event",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "distinct_id",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "user_id",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "anonymous_id",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "properties",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "url",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "host",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "path",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "referrer",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "referrer_domain",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "utm_source",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "utm_medium",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "utm_campaign",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "utm_term",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "utm_content",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "country",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "region",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "city",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "browser",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "os",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "device",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "lib",
+      "type": "string",
+      "required": true
+    }
+  ]
+}

@@ -11,27 +11,34 @@ const OWNER = "25507937";
 
 let env: Env;
 let pending: Promise<unknown>[];
+let sent: Record<string, unknown>[][];
+const send = vi.fn(async (records: Record<string, unknown>[]) => {
+  sent.push(records);
+});
 const ctx = (props?: unknown) =>
   ({ waitUntil: (p: Promise<unknown>) => pending.push(p), passThroughOnException() {}, props }) as never;
 const upstream = vi.fn<typeof fetch>();
 
 beforeEach(() => {
   pending = [];
+  sent = [];
+  send.mockClear();
   clearKeyCache();
   env = {
     DB: fakeD1(),
     OAUTH_KV: {} as KVNamespace,
     OAUTH_PROVIDER: {} as OAuthHelpers,
-    TINYBIRD_HOST: "https://tinybird.test",
-    TINYBIRD_INGEST_TOKEN: "ingest-token",
-    TINYBIRD_READ_TOKEN: "read-token",
+    EVENTS: { send } as unknown as Env["EVENTS"],
+    CLOUDFLARE_ACCOUNT_ID: "acct",
+    EVENTS_BUCKET: "events-bucket",
+    BASIN_SQL_TOKEN: "sql-token",
     ANON_SALT: "salt",
     GITHUB_CLIENT_ID: "gh-client",
     GITHUB_CLIENT_SECRET: "gh-secret",
     ALLOWED_GITHUB_USER_ID: OWNER,
   };
   upstream.mockReset();
-  upstream.mockImplementation(async () => Response.json({ successful_rows: 1, quarantined_rows: 0 }));
+  upstream.mockImplementation(async () => Response.json({ success: true, result: { schema: [], rows: [] } }));
   vi.stubGlobal("fetch", upstream);
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -49,9 +56,8 @@ describe("POST /e", () => {
     expect(res.status).toBe(202);
     expect(await res.json()).toEqual({ accepted: 1, rejected: 0 });
     await Promise.all(pending);
-    const [url, init] = upstream.mock.calls[0] ?? [];
-    expect(url).toBe("https://tinybird.test/v0/events?name=events");
-    expect(JSON.parse(String(init?.body))).toMatchObject({ project_id: "site", event: "$pageview", path: "/" });
+    expect(sent[0]?.[0]).toMatchObject({ project_id: "site", event: "$pageview", path: "/" });
+    expect(sent[0]?.[0]?.timestamp).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
   });
 
   it("refuses unknown keys and other origins", async () => {
@@ -68,9 +74,9 @@ describe("POST /e", () => {
     const { secret_key } = await createProject(env.DB, { name: "App" });
     const ok = await post({ event: "signup", user_id: "u1" }, { Authorization: `Bearer ${secret_key}` });
     expect(ok.status).toBe(202);
-    expect(JSON.parse(String(upstream.mock.calls[0]?.[1]?.body))).toMatchObject({ project_id: "app", lib: "server" });
+    expect(sent[0]?.[0]).toMatchObject({ project_id: "app", lib: "server" });
 
-    upstream.mockResolvedValueOnce(new Response("down", { status: 503 }));
+    send.mockRejectedValueOnce(new Error("stream unavailable"));
     const failed = await post({ event: "signup" }, { Authorization: `Bearer ${secret_key}` });
     expect(failed.status).toBe(502);
   });
@@ -110,7 +116,11 @@ describe("/mcp", () => {
     );
   const call = async (name: string, args: object) => {
     const res = await rpc({ method: "tools/call", params: { name, arguments: args } });
-    return ((await res.json()) as { result: { isError?: boolean; structuredContent: Record<string, never> } }).result;
+    return (
+      (await res.json()) as {
+        result: { isError?: boolean; structuredContent: Record<string, never>; content: { text: string }[] };
+      }
+    ).result;
   };
 
   it("is refused without a token, and for anyone but the owner", async () => {
@@ -152,20 +162,36 @@ describe("/mcp", () => {
     expect(duplicate.isError).toBe(true);
   });
 
-  it("runs analytics as parameterized Tinybird queries with the read token", async () => {
+  it("runs analytics through Basin SQL with the read token", async () => {
     await createProject(env.DB, { name: "Site", domains: ["site.com"] });
     upstream.mockResolvedValue(
-      Response.json({ meta: [], data: [{ value: "/", visitors: "3", events: "5" }], rows: 1 }),
+      Response.json({
+        success: true,
+        result: { schema: [{ name: "value" }], rows: [{ value: "/", visitors: 3, events: 5 }], metrics: {} },
+      }),
     );
     const result = await call("breakdown", { dimension: "path", period: "today" });
     expect(result.structuredContent.rows).toEqual([{ value: "/", visitors: 3, events: 5 }]);
 
     const [url, init] = upstream.mock.calls[0] ?? [];
-    expect(url).toBe("https://tinybird.test/v0/sql");
-    expect(init?.headers).toMatchObject({ Authorization: "Bearer read-token" });
-    const form = new URLSearchParams(String(init?.body));
-    expect(form.get("q")).toMatch(/^%\n/);
-    expect(Object.values(Object.fromEntries(form))).toContain("site"); // the only project is the default
+    expect(url).toBe("https://api.sql.cloudflarestorage.com/api/v1/accounts/acct/basin-sql/query/events-bucket");
+    expect(init?.headers).toMatchObject({ Authorization: "Bearer sql-token" });
+    const body = JSON.parse(String(init?.body)) as { query: string };
+    expect(body.query).toContain("FROM seerstack.events");
+    expect(body.query).toContain("project_id = 'site'"); // the only project is the default
+  });
+
+  it("turns Basin SQL errors into hints for the agent", async () => {
+    upstream.mockResolvedValue(
+      Response.json({ success: false, errors: [{ code: 40004, message: "column 'nope' not found" }] }, { status: 400 }),
+    );
+    const result = await call("run_sql", { sql: "SELECT nope FROM seerstack.events" });
+    expect(result.isError).toBe(true);
+    const text = result.content[0]?.text;
+    expect(text).toContain("column 'nope' not found");
+    expect(text).toContain("Hint:");
+    const body = JSON.parse(String(upstream.mock.calls[0]?.[1]?.body)) as { query: string };
+    expect(body.query).toBe("SELECT nope FROM seerstack.events\nLIMIT 10000");
   });
 });
 

@@ -1,6 +1,6 @@
 # 0004 — MCP tools run parameterized Query API templates
 
-**Status:** Accepted
+**Status:** Superseded by [0009](./0009-events-in-r2-via-pipelines-and-basin-sql.md). SQL is still built in TypeScript next to the tools, but values are quoted literals, since Basin SQL has no bound parameters.
 **Date:** 2026-11-02
 
 ## Context

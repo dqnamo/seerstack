@@ -1,14 +1,12 @@
-import { toClickHouseTime } from "./enrich";
-import type { Env } from "./env";
+import { toIsoTime } from "./enrich";
 import { QueryError } from "./errors";
 import { BUCKET_SQL, bucketKeys, type Interval, previousRange, type Range } from "./periods";
-import { query } from "./tinybird";
+import { EVENTS_TABLE, query, type ReadEnv } from "./store";
 
-// The prebuilt questions behind the MCP tools. Each `*Sql` function returns a
-// Tinybird template plus its params; the matching function runs it and shapes
-// the result.
+// The prebuilt questions behind the MCP tools. Each `*Sql` function returns
+// Basin SQL; the matching function runs it and shapes the result.
 
-type Db = Pick<Env, "TINYBIRD_HOST" | "TINYBIRD_INGEST_TOKEN" | "TINYBIRD_READ_TOKEN">;
+type Db = ReadEnv;
 
 export const DIMENSIONS = [
   "event",
@@ -35,52 +33,66 @@ const NONE = "(none)";
 const PAGEVIEW = "$pageview";
 const IDENTIFY = "$identify";
 const SESSION_GAP_SECONDS = 30 * 60;
+// Basin SQL returns at most this many rows, and only 500 without a LIMIT.
+const MAX_ROWS = 10_000;
 
 export type Filters = Record<string, string>;
-export type Sql = { sql: string; params: Record<string, string> };
 
-// Every value goes through bind() and becomes a `{{String(pN)}}` placeholder
-// that Tinybird fills in. Only allowlisted column names and validated numbers
-// are written into the SQL directly.
+// Basin SQL has no bound parameters, so every value goes through literal():
+// single quotes are doubled, and backslashes are spliced in with chr(92) so the
+// literal means the same thing whether or not the parser treats `\` as an
+// escape. Only allowlisted column names and validated numbers are written into
+// the SQL directly.
+export function literal(value: string): string {
+  const quote = (part: string) => `'${part.replace(/'/g, "''")}'`;
+  if (!value.includes("\\")) return quote(value);
+  return `concat(${value.split("\\").map(quote).join(", chr(92), ")})`;
+}
+
 export class SqlBuilder {
-  readonly params: Record<string, string> = {};
-  private count = 0;
-
   bind(value: string): string {
-    const name = `p${this.count++}`;
-    this.params[name] = value;
-    return `{{String(${name})}}`;
+    return literal(value);
   }
 
   column(dimension: string): string {
     if ((DIMENSIONS as readonly string[]).includes(dimension)) return dimension;
     const property = /^properties\.(.+)$/.exec(dimension)?.[1];
-    if (property) return `JSONExtractString(properties, ${this.bind(property)})`;
+    if (property) return `coalesce(json_as_text(properties, ${this.bind(property)}), '')`;
     throw new QueryError(
       `Unknown dimension "${dimension}"`,
       `Use one of ${DIMENSIONS.join(", ")}, or properties.<key>.`,
     );
   }
 
+  time(ms: number): string {
+    return `CAST(${this.bind(toIsoTime(ms))} AS TIMESTAMP)`;
+  }
+
   scope(project: string, range: Range, filters: Filters = {}): string[] {
     return [
       `project_id = ${this.bind(project)}`,
-      `timestamp >= toDateTime64(${this.bind(toClickHouseTime(range.from.getTime()))}, 3, 'UTC')`,
-      `timestamp < toDateTime64(${this.bind(toClickHouseTime(range.to.getTime()))}, 3, 'UTC')`,
+      `timestamp >= ${this.time(range.from.getTime())}`,
+      `timestamp < ${this.time(range.to.getTime())}`,
       ...Object.entries(filters).map(
         ([dimension, value]) => `${this.column(dimension)} = ${this.bind(value === NONE ? "" : value)}`,
       ),
     ];
-  }
-
-  build(body: string): Sql {
-    return { sql: `%\n${body}`, params: this.params };
   }
 }
 
 const where = (conditions: string[]) => `WHERE ${conditions.join("\n  AND ")}`;
 const num = (value: unknown) => Number(value ?? 0);
 const rangeJson = (range: Range) => ({ from: range.from.toISOString(), to: range.to.toISOString() });
+
+// Timestamps come back as strings or epoch numbers; tools always return ISO.
+export function isoTime(value: unknown): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  const ms =
+    typeof value === "number"
+      ? value
+      : Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(String(value)) ? String(value) : `${String(value).replace(" ", "T")}Z`);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : String(value);
+}
 
 function positiveInt(value: number, name: string, max: number): number {
   if (!Number.isInteger(value) || value < 1 || value > max) throw new QueryError(`${name} must be 1-${max}`);
@@ -100,45 +112,68 @@ const METRICS = [
 ] as const;
 type Metrics = Record<(typeof METRICS)[number], number>;
 
+const T = EVENTS_TABLE;
+
 // Sessions are derived, not tracked: a visitor's pageviews more than 30
-// minutes apart start a new session.
-export function overviewSql(project: string, range: Range, filters?: Filters): Sql {
+// minutes apart start a new session. Rates are worked out in TypeScript.
+export function overviewSql(project: string, range: Range, filters?: Filters): string {
   const b = new SqlBuilder();
   const scope = b.scope(project, range, filters);
   const pageview = b.bind(PAGEVIEW);
-  return b.build(`WITH
+  const previous = "LAG(timestamp) OVER (PARTITION BY distinct_id ORDER BY timestamp)";
+  return `WITH
   views AS (
-    SELECT distinct_id, timestamp FROM events
+    SELECT distinct_id, timestamp FROM ${T}
     ${where([...scope, `event = ${pageview}`])}
   ),
   marked AS (
     SELECT distinct_id, timestamp,
-      dateDiff('second', lagInFrame(timestamp, 1, toDateTime64(0, 3, 'UTC')) OVER (PARTITION BY distinct_id ORDER BY timestamp ROWS BETWEEN 1 PRECEDING AND CURRENT ROW), timestamp) > ${SESSION_GAP_SECONDS} AS is_new
+      CASE WHEN ${previous} IS NULL OR to_unixtime(timestamp) - to_unixtime(${previous}) > ${SESSION_GAP_SECONDS} THEN 1 ELSE 0 END AS is_new
     FROM views
   ),
+  numbered AS (
+    SELECT distinct_id, timestamp,
+      SUM(is_new) OVER (PARTITION BY distinct_id ORDER BY timestamp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS session
+    FROM marked
+  ),
   sessions AS (
-    SELECT distinct_id, session, count() AS views, dateDiff('second', min(timestamp), max(timestamp)) AS seconds
-    FROM (
-      SELECT distinct_id, timestamp, sum(is_new) OVER (PARTITION BY distinct_id ORDER BY timestamp ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS session
-      FROM marked
-    )
+    SELECT distinct_id, session, COUNT(*) AS views, to_unixtime(MAX(timestamp)) - to_unixtime(MIN(timestamp)) AS seconds
+    FROM numbered
     GROUP BY distinct_id, session
+  ),
+  totals AS (
+    SELECT
+      approx_distinct(distinct_id) AS visitors,
+      COALESCE(SUM(views), 0) AS pageviews,
+      COUNT(*) AS sessions,
+      COALESCE(SUM(CASE WHEN views = 1 THEN 1 ELSE 0 END), 0) AS bounces,
+      COALESCE(SUM(seconds), 0) AS session_seconds
+    FROM sessions
+  ),
+  others AS (
+    SELECT COUNT(*) AS events FROM ${T}
+    ${where([...scope, `event != ${pageview}`])}
   )
-SELECT
-  uniqExact(distinct_id) AS visitors,
-  sum(views) AS pageviews,
-  count() AS sessions,
-  if(count() = 0, 0, round(countIf(views = 1) / count() * 100, 1)) AS bounce_rate,
-  if(count() = 0, 0, round(avg(seconds))) AS avg_session_seconds,
-  if(count() = 0, 0, round(sum(views) / count(), 2)) AS views_per_session,
-  (SELECT count() FROM events ${where([...scope, `event != ${pageview}`])}) AS events
-FROM sessions`);
+SELECT visitors, pageviews, sessions, bounces, session_seconds, events
+FROM totals CROSS JOIN others
+LIMIT 1`;
 }
 
+const round = (value: number, places: number) => Math.round(value * 10 ** places) / 10 ** places;
+
 async function metrics(db: Db, project: string, range: Range, filters?: Filters): Promise<Metrics> {
-  const { sql, params } = overviewSql(project, range, filters);
-  const row = (await query(db, sql, params)).data[0] ?? {};
-  return Object.fromEntries(METRICS.map((m) => [m, num(row[m])])) as Metrics;
+  const row = (await query(db, overviewSql(project, range, filters))).rows[0] ?? {};
+  const sessions = num(row.sessions);
+  const pageviews = num(row.pageviews);
+  return {
+    visitors: num(row.visitors),
+    pageviews,
+    sessions,
+    bounce_rate: sessions === 0 ? 0 : round((num(row.bounces) / sessions) * 100, 1),
+    avg_session_seconds: sessions === 0 ? 0 : Math.round(num(row.session_seconds) / sessions),
+    views_per_session: sessions === 0 ? 0 : round(pageviews / sessions, 2),
+    events: num(row.events),
+  };
 }
 
 export async function overview(db: Db, project: string, range: Range, filters?: Filters, compare = true) {
@@ -168,14 +203,15 @@ export function timeseriesSql(
   interval: Interval,
   event: string,
   filters?: Filters,
-): Sql {
+): string {
   const b = new SqlBuilder();
   const conditions = [...b.scope(project, range, filters), `event = ${b.bind(event)}`];
-  return b.build(`SELECT ${BUCKET_SQL[interval]} AS bucket, uniqExact(distinct_id) AS visitors, count() AS events
-FROM events
+  return `SELECT ${BUCKET_SQL[interval]} AS bucket, approx_distinct(distinct_id) AS visitors, COUNT(*) AS events
+FROM ${T}
 ${where(conditions)}
-GROUP BY bucket
-ORDER BY bucket`);
+GROUP BY ${BUCKET_SQL[interval]}
+ORDER BY bucket
+LIMIT ${MAX_ROWS}`;
 }
 
 export async function timeseries(
@@ -187,8 +223,8 @@ export async function timeseries(
   filters?: Filters,
 ) {
   const keys = bucketKeys(range, interval);
-  const { sql, params } = timeseriesSql(project, range, interval, event, filters);
-  const rows = (await query<{ bucket: string; visitors: unknown; events: unknown }>(db, sql, params)).data;
+  const sql = timeseriesSql(project, range, interval, event, filters);
+  const rows = (await query<{ bucket: string; visitors: unknown; events: unknown }>(db, sql)).rows;
   const byBucket = new Map(rows.map((r) => [r.bucket, r]));
   return {
     project,
@@ -211,16 +247,17 @@ export function breakdownSql(
   event: string | undefined,
   filters: Filters | undefined,
   limit: number,
-): Sql {
+): string {
   const b = new SqlBuilder();
   const conditions = b.scope(project, range, filters);
   if (event) conditions.push(`event = ${b.bind(event)}`);
-  return b.build(`SELECT ${b.column(dimension)} AS value, uniqExact(distinct_id) AS visitors, count() AS events
-FROM events
+  const column = b.column(dimension);
+  return `SELECT ${column} AS value, approx_distinct(distinct_id) AS visitors, COUNT(*) AS events
+FROM ${T}
 ${where(conditions)}
-GROUP BY value
+GROUP BY ${column}
 ORDER BY visitors DESC, events DESC
-LIMIT ${positiveInt(limit, "limit", 1000)}`);
+LIMIT ${positiveInt(limit, "limit", 1000)}`;
 }
 
 export async function breakdown(
@@ -232,15 +269,15 @@ export async function breakdown(
   filters: Filters | undefined,
   limit: number,
 ) {
-  const { sql, params } = breakdownSql(project, range, dimension, event, filters, limit);
-  const rows = (await query<{ value: string; visitors: unknown; events: unknown }>(db, sql, params)).data;
+  const sql = breakdownSql(project, range, dimension, event, filters, limit);
+  const rows = (await query<{ value: string | null; visitors: unknown; events: unknown }>(db, sql)).rows;
   return {
     project,
     range: rangeJson(range),
     dimension,
     event: event ?? "(all events)",
     rows: rows.map((r) => ({
-      value: r.value === "" ? NONE : r.value,
+      value: r.value === "" || r.value === null ? NONE : r.value,
       visitors: num(r.visitors),
       events: num(r.events),
     })),
@@ -249,28 +286,69 @@ export async function breakdown(
 
 // --- events ---------------------------------------------------------------
 
-export function eventsSql(project: string, range: Range): Sql {
+const MAX_PROPERTY_KEYS = 50;
+const PROPERTY_SAMPLES_PER_EVENT = 20;
+
+export function eventsSql(project: string, range: Range): string {
   const b = new SqlBuilder();
-  return b.build(`SELECT
-  event,
-  count() AS events,
-  uniqExact(distinct_id) AS users,
-  toString(max(timestamp)) AS last_seen,
-  groupUniqArrayArray(50)(JSONExtractKeys(properties)) AS property_keys
-FROM events
+  return `SELECT event, COUNT(*) AS events, approx_distinct(distinct_id) AS users, MAX(timestamp) AS last_seen
+FROM ${T}
 ${where(b.scope(project, range))}
 GROUP BY event
 ORDER BY events DESC
-LIMIT 500`);
+LIMIT 500`;
+}
+
+// There's no JSON-keys aggregate, so property keys come from each event's
+// most recent non-empty properties.
+export function propertySamplesSql(project: string, range: Range): string {
+  const b = new SqlBuilder();
+  return `SELECT event, properties FROM (
+  SELECT event, properties, ROW_NUMBER() OVER (PARTITION BY event ORDER BY timestamp DESC) AS n
+  FROM ${T}
+  ${where([...b.scope(project, range), "properties != '{}'"])}
+) AS recent
+WHERE n <= ${PROPERTY_SAMPLES_PER_EVENT}
+LIMIT ${MAX_ROWS}`;
+}
+
+function propertyKeys(samples: { event: string; properties: string }[]): Map<string, string[]> {
+  const keys = new Map<string, Set<string>>();
+  for (const { event, properties } of samples) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(properties);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+    const set = keys.get(event) ?? new Set<string>();
+    for (const key of Object.keys(parsed)) if (set.size < MAX_PROPERTY_KEYS) set.add(key);
+    keys.set(event, set);
+  }
+  return new Map([...keys].map(([event, set]) => [event, [...set].sort()]));
 }
 
 export async function listEvents(db: Db, project: string, range: Range) {
-  const { sql, params } = eventsSql(project, range);
-  const rows = (await query<Record<string, unknown>>(db, sql, params)).data;
+  const [events, samples] = await Promise.all([
+    query<{ event: string; events: unknown; users: unknown; last_seen: unknown }>(db, eventsSql(project, range)),
+    // Keys are a nice-to-have: a large project shouldn't fail the whole tool.
+    query<{ event: string; properties: string }>(db, propertySamplesSql(project, range)).catch((e) => {
+      console.warn("property key sample failed", e);
+      return { rows: [] };
+    }),
+  ]);
+  const keys = propertyKeys(samples.rows);
   return {
     project,
     range: rangeJson(range),
-    events: rows.map((r) => ({ ...r, events: num(r.events), users: num(r.users) })),
+    events: events.rows.map((r) => ({
+      event: r.event,
+      events: num(r.events),
+      users: num(r.users),
+      last_seen: isoTime(r.last_seen),
+      property_keys: keys.get(r.event) ?? [],
+    })),
   };
 }
 
@@ -280,39 +358,62 @@ export type FunnelStep = { event: string; path?: string };
 
 // People are user_id when known. Anonymous visitors who later called identify
 // (same anonymous_id) count as that user, so a funnel can start before signup.
-export function funnelSql(project: string, range: Range, steps: FunnelStep[], windowSeconds: number): Sql {
+//
+// Every step-1 event starts an attempt. Each later step takes the person's
+// earliest matching event after the previous step and within the window of
+// the attempt's start (the same rule as ClickHouse's windowFunnel). A person
+// reaches step N if any attempt does.
+export function funnelSql(project: string, range: Range, steps: FunnelStep[], windowSeconds: number): string {
   if (steps.length < 2 || steps.length > 10) throw new QueryError("A funnel needs 2-10 steps");
+  const window = positiveInt(windowSeconds, "window", 90 * 86_400);
   const b = new SqlBuilder();
-  const conditions = steps.map((s) =>
-    s.path ? `event = ${b.bind(s.event)} AND path = ${b.bind(s.path)}` : `event = ${b.bind(s.event)}`,
-  );
+  const flags = steps.map((s, i) => {
+    const condition = s.path ? `event = ${b.bind(s.event)} AND path = ${b.bind(s.path)}` : `event = ${b.bind(s.event)}`;
+    return `CASE WHEN ${condition} THEN 1 ELSE 0 END AS s${i + 1}`;
+  });
   const names = [...new Set(steps.map((s) => s.event))].map((e) => b.bind(e));
-  return b.build(`WITH aliases AS (
-  SELECT anonymous_id, any(user_id) AS alias FROM events
-  WHERE project_id = ${b.bind(project)} AND event = ${b.bind(IDENTIFY)} AND user_id != '' AND anonymous_id != ''
-  GROUP BY anonymous_id
-)
-SELECT level, count() AS people FROM (
-  SELECT
-    coalesce(nullIf(events.user_id, ''), nullIf(aliases.alias, ''), events.anonymous_id) AS person,
-    windowFunnel(${positiveInt(windowSeconds, "window", 90 * 86_400)})(toDateTime(timestamp), ${conditions.map((c) => `(${c})`).join(", ")}) AS level
-  FROM events
-  LEFT JOIN aliases ON aliases.anonymous_id = events.anonymous_id
-  ${where([...b.scope(project, range), `event IN (${names.join(", ")})`])}
-  GROUP BY person
-)
-WHERE person != '' AND level > 0
-GROUP BY level
-ORDER BY level`);
+  const chain = steps.slice(1).map(
+    (_, i) => `  step${i + 2} AS (
+    SELECT p.person, p.start, MIN(h.ts) AS at
+    FROM step${i + 1} p
+    JOIN hits h ON h.person = p.person
+    WHERE h.s${i + 2} = 1 AND h.ts > p.at AND to_unixtime(h.ts) <= to_unixtime(p.start) + ${window}
+    GROUP BY p.person, p.start
+  )`,
+  );
+  const counts = steps.map(
+    (_, i) =>
+      `SELECT ${i + 1} AS step, COUNT(*) AS people FROM (SELECT person FROM step${i + 1} GROUP BY person) AS reached${i + 1}`,
+  );
+  return `WITH
+  aliases AS (
+    SELECT anonymous_id AS alias_anonymous_id, MIN(user_id) AS alias FROM ${T}
+    WHERE project_id = ${b.bind(project)} AND event = ${b.bind(IDENTIFY)} AND user_id != '' AND anonymous_id != ''
+    GROUP BY anonymous_id
+  ),
+  hits AS (
+    SELECT
+      coalesce(nullif(user_id, ''), nullif(alias, ''), anonymous_id) AS person,
+      timestamp AS ts,
+      ${flags.join(",\n      ")}
+    FROM ${T}
+    LEFT JOIN aliases ON alias_anonymous_id = anonymous_id
+    ${where([...b.scope(project, range), `event IN (${names.join(", ")})`])}
+  ),
+  step1 AS (
+    SELECT DISTINCT person, ts AS start, ts AS at FROM hits WHERE s1 = 1 AND person != ''
+  ),
+${chain.join(",\n")}
+${counts.join("\nUNION ALL\n")}
+ORDER BY step
+LIMIT ${MAX_ROWS}`;
 }
 
 export async function funnel(db: Db, project: string, range: Range, steps: FunnelStep[], windowSeconds: number) {
-  const { sql, params } = funnelSql(project, range, steps, windowSeconds);
-  const rows = (await query<{ level: unknown; people: unknown }>(db, sql, params)).data;
-  // windowFunnel returns the furthest step reached; step N counts everyone at level >= N.
-  const reached = steps.map((_, i) =>
-    rows.filter((r) => num(r.level) >= i + 1).reduce((sum, r) => sum + num(r.people), 0),
-  );
+  const sql = funnelSql(project, range, steps, windowSeconds);
+  const rows = (await query<{ step: unknown; people: unknown }>(db, sql)).rows;
+  const byStep = new Map(rows.map((r) => [num(r.step), num(r.people)]));
+  const reached = steps.map((_, i) => byStep.get(i + 1) ?? 0);
   const pct = (a: number, b: number | undefined) => (b ? Math.round((a / b) * 1000) / 10 : null);
   return {
     project,
@@ -330,20 +431,23 @@ export async function funnel(db: Db, project: string, range: Range, steps: Funne
 
 // --- projects -------------------------------------------------------------
 
+export function activitySql(now = Date.now()): string {
+  const b = new SqlBuilder();
+  return `SELECT project_id, COUNT(*) AS events, approx_distinct(distinct_id) AS visitors, MAX(timestamp) AS last_event
+FROM ${T}
+WHERE timestamp >= ${b.time(now - 30 * 86_400_000)}
+GROUP BY project_id
+LIMIT ${MAX_ROWS}`;
+}
+
 export async function projectActivity(db: Db) {
   const rows = (
-    await query<{ project_id: string; events: unknown; visitors: unknown; last_event: string }>(
-      db,
-      `SELECT project_id, count() AS events, uniqExact(distinct_id) AS visitors, toString(max(timestamp)) AS last_event
-FROM events
-WHERE timestamp >= now() - INTERVAL 30 DAY
-GROUP BY project_id`,
-    )
-  ).data;
+    await query<{ project_id: string; events: unknown; visitors: unknown; last_event: unknown }>(db, activitySql())
+  ).rows;
   return new Map(
     rows.map((r) => [
       r.project_id,
-      { events_30d: num(r.events), visitors_30d: num(r.visitors), last_event: r.last_event },
+      { events_30d: num(r.events), visitors_30d: num(r.visitors), last_event: isoTime(r.last_event) },
     ]),
   );
 }

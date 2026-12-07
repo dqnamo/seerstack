@@ -8,14 +8,14 @@ import { QueryError } from "./errors";
 import { defaultInterval, INTERVALS, PERIODS, resolveRange } from "./periods";
 import { createProject, getProject, listProjects, type Project, rotateKeys, updateProject } from "./projects";
 import { COLUMNS, EXAMPLES, NOTES } from "./schema-info";
-import { runSql } from "./tinybird";
+import { runSql } from "./store";
 
 const INSTRUCTIONS = `Seerstack holds web and product analytics for all of this user's projects. There is no dashboard: answer questions and manage projects by calling these tools.
 
 - Start with list_projects to see project IDs and recent activity.
 - To track a new site or app, call create_project with its domains, then give the user the returned script tag (and the secret key for server-side events, which is shown only once).
 - Use overview, timeseries, breakdown, list_events and funnel for common questions. They take a period (default 7d) or date_from/date_to, and exact-match filters.
-- For anything else, call get_schema, then run_sql with ClickHouse SQL against the single events table (always filter on project_id and timestamp).
+- For anything else, call get_schema, then run_sql with SQL against the single seerstack.events table (always filter on project_id and timestamp).
 - Answer "why" questions by comparing periods and breaking down by referrer_domain, utm_*, path, country, browser, os and device.
 All times are UTC.`;
 
@@ -339,8 +339,8 @@ export function buildMcpServer(env: Env, origin: string): McpServer {
     {
       title: "Run SQL",
       description:
-        "Run one read-only ClickHouse SELECT against the events table (all projects; filter on project_id). Limits: 10 s, 10,000 rows. Returns columns, rows, truncated and stats.",
-      inputSchema: { sql: z.string().describe("A single ClickHouse SELECT or WITH query") },
+        "Run one read-only SELECT (Basin SQL, a PostgreSQL-like dialect) against seerstack.events (all projects; filter on project_id and timestamp). Up to 10,000 rows. Returns columns, rows, truncated and stats.",
+      inputSchema: { sql: z.string().describe("A single SELECT or WITH query against seerstack.events") },
       annotations: readOnly,
     },
     ({ sql }) => run(() => runSql(env, sql)),

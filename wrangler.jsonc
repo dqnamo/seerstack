@@ -12,17 +12,19 @@
     { "binding": "DB", "database_name": "seerstack", "database_id": "8d50e6e8-f1ff-4f9d-9f04-a21c5e8d8f4a" }
   ],
   "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "9e85039c7f784d0099e300c4dd45c2e1" }],
+  // The `seerstack_events` stream (`wrangler basin pipelines streams get seerstack_events` shows its ID).
+  "pipelines": [{ "binding": "EVENTS", "stream": "385a4bb7f99f45479e5e01005cdfe2ce" }],
   "vars": {
-    // Your Tinybird workspace's region. `tb info` shows it.
-    "TINYBIRD_HOST": "https://api.europe-west2.gcp.tinybird.co",
+    // Basin SQL reads `seerstack.events` from this account's R2 bucket.
+    "CLOUDFLARE_ACCOUNT_ID": "8141a0b1e106d36cc7e4cc0d3f9f3ff8",
+    "EVENTS_BUCKET": "seerstack-events",
     // The GitHub OAuth App used to sign in on /authorize (callback: https://seerstack.com/callback).
     "GITHUB_CLIENT_ID": "Ov23li2HBDH0iCb2FJS2",
     // Only this GitHub account can connect MCP clients (`gh api user --jq .id`).
     "ALLOWED_GITHUB_USER_ID": "25507937"
   }
   // Secrets (`wrangler secret put <NAME>`):
-  //   TINYBIRD_INGEST_TOKEN  full value of the seerstack_ingest token
-  //   TINYBIRD_READ_TOKEN    full value of the seerstack_read token
+  //   BASIN_SQL_TOKEN        API token with Basin SQL Read, Basin Catalog and R2 Storage on the events bucket
   //   ANON_SALT              any long random string, for cookieless visitor IDs
   //   GITHUB_CLIENT_SECRET   the GitHub OAuth App's client secret
 }

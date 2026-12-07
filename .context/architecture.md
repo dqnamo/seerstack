@@ -1,6 +1,6 @@
 # Architecture
 
-One Cloudflare Worker (Hono) at https://seerstack.com. Projects live in D1, OAuth state in KV, and events in one Tinybird datasource. The only UI is a static homepage and the OAuth consent page.
+One Cloudflare Worker (Hono) at https://seerstack.com. Projects live in D1, OAuth state in KV, and events in one Iceberg table in R2, written by a Pipelines stream and read with Basin SQL. Everything runs on Cloudflare. The only UI is a static homepage and the OAuth consent page.
 
 ```mermaid
 flowchart LR
@@ -9,8 +9,9 @@ flowchart LR
   agents["Agents<br/>(Claude, Cursor…)"] -- "/mcp + OAuth token" --> worker
   worker["seerstack Worker"] -- "projects, keys" --> d1[("D1")]
   worker -- "OAuth clients, grants, tokens" --> kv[("KV")]
-  worker -- "Events API<br/>seerstack_ingest (APPEND)" --> tb[("Tinybird<br/>events")]
-  worker -- "Query API /v0/sql<br/>seerstack_read (READ)" --> tb
+  worker -- "EVENTS binding<br/>send()" --> stream["Pipelines stream<br/>seerstack_events"]
+  stream -- "pipeline + sink<br/>(files every 60 s)" --> r2[("R2: seerstack-events<br/>Iceberg seerstack.events")]
+  worker -- "Basin SQL API<br/>BASIN_SQL_TOKEN" --> r2
   worker -. "sign-in" .-> gh["GitHub OAuth"]
 ```
 
@@ -24,7 +25,7 @@ flowchart LR
   - A bearer header means a server event: the key is resolved as a secret key.
   - Otherwise it's a browser event: the public key comes from `key` in the body, and the Origin must match the project's domains.
   - The body is parsed as JSON whatever the Content-Type (beacons send `text/plain` to avoid a CORS preflight). `src/normalize.ts` turns events into rows.
-  - Browser rows are written in `waitUntil`. Server rows are awaited, so a Tinybird failure returns 502.
+  - Rows go to the stream with `env.EVENTS.send()`. Browser rows are sent in `waitUntil`. Server rows are awaited, so a failed send returns 502. Rows become queryable about a minute later, once the sink writes its next file.
 - `GET/POST /authorize` and `GET /callback`: OAuth sign-in for MCP clients (`src/auth.ts`).
   1. The consent page shows the client's name and where the token goes.
   2. Allow redirects to GitHub with PKCE.
@@ -38,26 +39,32 @@ flowchart LR
 
 ## Querying
 
-- Prebuilt tools (`overview`, `timeseries`, `breakdown`, `list_events`, `funnel`, and activity in `list_projects`) are in `src/analytics.ts`. Each builds a Tinybird template: the SQL starts with `%`, and every value is a `{{String(pN)}}` placeholder that Tinybird binds from form params. Only allowlisted column names and validated integers are inlined.
-- `run_sql` runs agent-written SQL. `src/sql-guard.ts` checks it (single SELECT/WITH, no SETTINGS/FORMAT/INTO/system tables/external table functions), then wraps it with caps of 10,000 rows, 10 s and 1 GB.
-- Both use the `seerstack_read` token, which can only read `events`.
+- Prebuilt tools (`overview`, `timeseries`, `breakdown`, `list_events`, `funnel`, and activity in `list_projects`) are in `src/analytics.ts`. Each builds Basin SQL (Apache DataFusion's dialect). Every value is quoted by `literal()`, and only allowlisted column names and validated integers are inlined (ADR 0009). Every query sets a `LIMIT`.
+  - Unique counts use `approx_distinct`.
+  - Sessions use `LAG`/`SUM` window functions.
+  - Funnels are a chain of CTE joins that follows `windowFunnel`'s rule.
+  - `list_events` reads property keys from up to 20 recent `properties` per event, parsed in TypeScript.
+- `run_sql` runs agent-written SQL. `src/sql-guard.ts` checks it (single SELECT/WITH, no INTO/system tables/file-reading table functions), then appends `LIMIT 10000` unless the query already ends with a smaller one.
+- `src/store.ts` posts the SQL to `https://api.sql.cloudflarestorage.com/api/v1/accounts/<account>/basin-sql/query/<bucket>` and maps errors to `QueryError` hints.
 
-## Tinybird
+## Storage
 
-- Datafiles: `tinybird/datasources/events.datasource` (Forward CLI, `tinybird.config.json` at the repo root).
-- The datasource defines two static tokens: `seerstack_ingest` (APPEND) and `seerstack_read` (READ).
-- Storage: MergeTree, partitioned by month, sorted by `(project_id, event, timestamp)`. Duplicates aren't collapsed.
+- Stream `seerstack_events`: structured, schema in `pipelines/events.schema.json` (every column is required; `timestamp`/`received_at` are RFC 3339). Schemas can't change after creation.
+- Pipeline: `pipelines/events.sql` copies the stream into the sink unchanged.
+- Sink `seerstack_events_sink`: Basin Catalog, bucket `seerstack-events`, table `seerstack.events`, Parquet (zstd), roll interval 60 s. Pipelines adds `__ingest_ts` and partitions by day on it.
+- Compaction is on in the bucket's catalog, so small files get merged.
+- Duplicates aren't collapsed.
 
 ## Config
 
 - `wrangler.jsonc`:
-  - Bindings: `DB` (D1 `seerstack`) and `OAUTH_KV`.
-  - Vars: `TINYBIRD_HOST`, `GITHUB_CLIENT_ID`, `ALLOWED_GITHUB_USER_ID`.
+  - Bindings: `DB` (D1 `seerstack`), `OAUTH_KV` and `EVENTS` (the `seerstack_events` stream).
+  - Vars: `CLOUDFLARE_ACCOUNT_ID`, `EVENTS_BUCKET`, `GITHUB_CLIENT_ID`, `ALLOWED_GITHUB_USER_ID`.
   - Custom domain: `seerstack.com`.
-- Secrets: `TINYBIRD_INGEST_TOKEN`, `TINYBIRD_READ_TOKEN`, `ANON_SALT`, `GITHUB_CLIENT_SECRET`.
+- Secrets: `BASIN_SQL_TOKEN` (Basin SQL Read, Basin Catalog and R2 Storage on `seerstack-events`), `ANON_SALT`, `GITHUB_CLIENT_SECRET`.
 - Production:
   - Cloudflare account jp@interface.london (the zone and the Worker).
-  - Tinybird workspace `seerstack` (europe-west2).
+  - R2 bucket `seerstack-events` and the `seerstack_events` stream, sink and pipeline, in the same account.
   - GitHub OAuth App "Seerstack" with callback https://seerstack.com/callback.
   - `ANON_SALT` is also kept in the gitignored `.env.production`.
-- Local dev reads `.dev.vars`, which points at Tinybird Local on `:7181`. Run `wrangler d1 migrations apply seerstack --local` first.
+- Local dev reads `.dev.vars`. `wrangler dev` simulates the stream, so events sent locally go nowhere. Queries still go to the real Basin SQL table with `BASIN_SQL_TOKEN`. Run `wrangler d1 migrations apply seerstack --local` first.

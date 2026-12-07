@@ -7,7 +7,7 @@ import { HOME_HTML } from "./home";
 import { handleMcp } from "./mcp";
 import { BadRequest, extractEvents, normalizeEvents } from "./normalize";
 import { originAllowed, projectByPublicKey, projectBySecretKey } from "./projects";
-import { appendEvents } from "./tinybird";
+import { appendEvents } from "./store";
 import { TRACKER_JS } from "./tracker";
 
 const MAX_BODY_BYTES = 512 * 1024;

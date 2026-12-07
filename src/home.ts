@@ -1,6 +1,6 @@
 // The page served at /.
 
-import { CLAUDE, CLICKHOUSE, CLOUDFLARE, INTERFACE, OPENAI, TINYBIRD } from "./logos";
+import { CLAUDE, CLOUDFLARE, INTERFACE, OPENAI, PARQUET, WORKERS } from "./logos";
 import { BASE_CSS, HEAD } from "./styles";
 
 const REPO_URL = "https://github.com/dqnamo/seerstack";
@@ -26,10 +26,9 @@ ${HEAD}
   /* Each icon is lit from the top: a radial gradient and a border derived from its brand colour. */
   .icon { --border: color-mix(in srgb, var(--bg) 70%, #000); box-sizing: border-box; display: grid; place-items: center; width: 3.25rem; height: 3.25rem; border: 1px solid var(--border); border-radius: 0.875rem; background: radial-gradient(circle at 50% 0%, color-mix(in srgb, var(--bg) 60%, #fff), var(--bg) 60%, color-mix(in srgb, var(--bg) 85%, #000)); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.3), 0 1px 2px rgb(0 0 0 / 0.2), 0 8px 20px -4px rgb(0 0 0 / 0.3), 0 4px 12px color-mix(in srgb, var(--bg) 35%, transparent); }
   .icon svg { width: 1.75rem; height: 1.75rem; fill: currentColor; }
-  .icon.clickhouse { --bg: #faff69; color: #000; }
-  .icon.tinybird { --bg: #27f795; color: #000; }
+  .icon.parquet { --bg: #50abf1; color: #fff; }
   .icon.openai { --bg: #000; --border: #3a3a3a; color: #fff; }
-  .icon.cloudflare { --bg: #f38020; color: #fff; }
+  .icon.cloudflare, .icon.workers { --bg: #f38020; color: #fff; }
   .icon.claude { --bg: #d97757; color: #fff; }
   .features h2 { margin: 1rem 0 0; font-size: 0.9375rem; font-weight: 500; }
   .features p { margin: 0.25rem 0 0; font-size: 0.875rem; color: var(--gray-11); }
@@ -67,12 +66,12 @@ ${HEAD}
   </header>
   <ul class="features">
     <li>
-      <div class="image"><div class="icons">${appIcon("clickhouse", "ClickHouse", CLICKHOUSE)}${appIcon("tinybird", "Tinybird", TINYBIRD)}</div></div>
+      <div class="image"><div class="icons">${appIcon("cloudflare", "Cloudflare R2", CLOUDFLARE)}${appIcon("parquet", "Apache Parquet", PARQUET)}</div></div>
       <h2>One table for all your sites</h2>
-      <p>Pageviews and events from every site go into a single ClickHouse table, hosted on Tinybird.</p>
+      <p>Pageviews and events from every site go into a single Iceberg table in your own Cloudflare R2 bucket.</p>
     </li>
     <li>
-      <div class="image"><div class="icons">${appIcon("cloudflare", "Cloudflare", CLOUDFLARE)}</div></div>
+      <div class="image"><div class="icons">${appIcon("workers", "Cloudflare Workers", WORKERS)}</div></div>
       <h2>A tiny API on Cloudflare</h2>
       <p>Add a script tag and pageviews start coming in. No cookies. Your servers can send events too.</p>
     </li>
